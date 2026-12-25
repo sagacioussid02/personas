@@ -1,5 +1,4 @@
 import os
-import json
 from datetime import datetime, timedelta, timezone
 from typing import Optional
 import boto3
@@ -43,15 +42,22 @@ class BedrockQuotaManager:
 
         self.table = self.dynamodb.Table(table_name)
 
-    def _get_window_key(self, user_id: str) -> str:
+    def _get_windows_elapsed(self) -> int:
         """
-        Generate a window-based partition key for the user.
+        Calculate number of windows elapsed since epoch.
         Window resets every `window_hours` hours from epoch.
         """
         now = datetime.now(timezone.utc)
         epoch = datetime(2000, 1, 1, 0, 0, 0, tzinfo=timezone.utc)
         elapsed = now - epoch
-        windows_elapsed = int(elapsed.total_seconds() / (self.window_hours * 3600))
+        return int(elapsed.total_seconds() / (self.window_hours * 3600))
+
+    def _get_window_key(self, user_id: str) -> str:
+        """
+        Generate a window-based partition key for the user.
+        Window resets every `window_hours` hours from epoch.
+        """
+        windows_elapsed = self._get_windows_elapsed()
         return f"{user_id}#{windows_elapsed}"
 
     def _get_ttl_timestamp(self) -> int:
@@ -64,6 +70,8 @@ class BedrockQuotaManager:
     def check_and_increment(self, user_id: str) -> dict:
         """
         Atomically check quota and increment if below limit.
+        Uses a ConditionExpression to ensure the increment only succeeds
+        if the user is still below their quota limit.
 
         Returns:
             {
@@ -77,42 +85,57 @@ class BedrockQuotaManager:
         ttl_timestamp = self._get_ttl_timestamp()
 
         # Calculate when the current window expires
-        now = datetime.now(timezone.utc)
+        windows_elapsed = self._get_windows_elapsed()
         epoch = datetime(2000, 1, 1, 0, 0, 0, tzinfo=timezone.utc)
-        elapsed = now - epoch
-        windows_elapsed = int(elapsed.total_seconds() / (self.window_hours * 3600))
         next_window_start = epoch + timedelta(hours=(windows_elapsed + 1) * self.window_hours)
         reset_at = next_window_start.isoformat()
 
         try:
-            # Atomic update: increment count if below limit
+            # Atomic update: increment count ONLY if below limit.
+            # ConditionExpression ensures write fails if count >= quota_limit.
             response = self.table.update_item(
                 Key={"pk": window_key},
                 UpdateExpression="ADD #count :inc SET #ttl = :ttl",
+                ConditionExpression="attribute_not_exists(#count) OR #count < :limit",
                 ExpressionAttributeNames={"#count": "count", "#ttl": "ttl"},
                 ExpressionAttributeValues={
                     ":inc": 1,
                     ":ttl": ttl_timestamp,
+                    ":limit": self.quota_limit,
                 },
                 ReturnValues="ALL_NEW",
             )
 
             new_count = response["Attributes"].get("count", 1)
-            allowed = new_count <= self.quota_limit
-
             return {
-                "allowed": allowed,
+                "allowed": True,
                 "current_count": new_count,
                 "limit": self.quota_limit,
                 "reset_at": reset_at,
             }
         except ClientError as e:
-            # If table does not exist or other error, fail open (allow request)
-            # and log for investigation
-            print(f"Warning: quota check failed: {e}")
+            # ConditionalCheckFailedException means user is at or over limit
+            if e.response["Error"]["Code"] == "ConditionalCheckFailedException":
+                # Read current count to include in response
+                try:
+                    get_response = self.table.get_item(Key={"pk": window_key})
+                    current_count = get_response.get("Item", {}).get("count", self.quota_limit)
+                except ClientError:
+                    current_count = self.quota_limit
+                return {
+                    "allowed": False,
+                    "current_count": current_count,
+                    "limit": self.quota_limit,
+                    "reset_at": reset_at,
+                }
+            # Other errors (table not found, permissions, throttling, network) → fail closed
+            # Log the error for investigation
+            import logging
+            logger = logging.getLogger(__name__)
+            logger.warning(f"Quota check error for user {user_id}: {e}")
             return {
-                "allowed": True,
-                "current_count": 0,
+                "allowed": False,
+                "current_count": self.quota_limit,
                 "limit": self.quota_limit,
                 "reset_at": reset_at,
             }
@@ -137,10 +160,8 @@ class BedrockQuotaManager:
             current_count = 0
 
         # Calculate reset time
-        now = datetime.now(timezone.utc)
+        windows_elapsed = self._get_windows_elapsed()
         epoch = datetime(2000, 1, 1, 0, 0, 0, tzinfo=timezone.utc)
-        elapsed = now - epoch
-        windows_elapsed = int(elapsed.total_seconds() / (self.window_hours * 3600))
         next_window_start = epoch + timedelta(hours=(windows_elapsed + 1) * self.window_hours)
         reset_at = next_window_start.isoformat()
 
