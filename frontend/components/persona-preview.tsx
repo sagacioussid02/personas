@@ -54,7 +54,7 @@ export function PersonaPreview({
             <h2 className="text-lg font-semibold text-gray-800 mb-2">Skills</h2>
             <ul className="list-disc list-inside space-y-1">
               {personaData.skills.map((skill, index) => (
-                <li key={index} className="text-gray-700">
+                <li key={`${skill}-${index}`} className="text-gray-700">
                   {skill}
                 </li>
               ))}
@@ -68,7 +68,7 @@ export function PersonaPreview({
             <h2 className="text-lg font-semibold text-gray-800 mb-2">Values</h2>
             <ul className="list-disc list-inside space-y-1">
               {personaData.values.map((value, index) => (
-                <li key={index} className="text-gray-700">
+                <li key={`${value}-${index}`} className="text-gray-700">
                   {value}
                 </li>
               ))}
@@ -82,7 +82,7 @@ export function PersonaPreview({
             <h2 className="text-lg font-semibold text-gray-800 mb-2">Interests</h2>
             <ul className="list-disc list-inside space-y-1">
               {personaData.interests.map((interest, index) => (
-                <li key={index} className="text-gray-700">
+                <li key={`${interest}-${index}`} className="text-gray-700">
                   {interest}
                 </li>
               ))}
