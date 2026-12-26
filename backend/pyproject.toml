@@ -31,6 +31,8 @@ dependencies = [
     "pypdf>=6.10.2",
     "python-docx>=1.1.2",
     "idna>=3.15",
+    "urllib3>=2.0.0",
+    "certifi>=2024.0.0",
 ]
 
 [project.optional-dependencies]
@@ -44,8 +46,6 @@ dev = [
     "types-python-jose>=3.3.0",
     "types-aiofiles>=23.0.0",
     "moto>=5.0.0",
-    "urllib3>=2.0.0",
-    "certifi>=2024.0.0",
 ]
 
 [tool.uv]
