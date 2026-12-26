@@ -244,3 +244,164 @@ def test_error_handling_other_errors():
         # Should fail closed (allow=False) on unknown errors
         assert result["allowed"] is False
         assert result["limit"] == 100
+
+
+@mock_dynamodb
+def test_invalid_user_id_empty():
+    """Test that empty user_id is rejected."""
+    dynamodb = boto3.resource("dynamodb", region_name="us-east-1")
+    table = dynamodb.create_table(
+        TableName="bedrock-quota",
+        KeySchema=[{"AttributeName": "pk", "KeyType": "HASH"}],
+        AttributeDefinitions=[{"AttributeName": "pk", "AttributeType": "S"}],
+        BillingMode="PAY_PER_REQUEST",
+    )
+
+    manager = BedrockQuotaManager(table_name="bedrock-quota", quota_limit=5)
+
+    # Empty string should raise ValueError
+    with pytest.raises(ValueError, match="non-empty string"):
+        manager.check_and_increment("")
+
+    # None should raise ValueError
+    with pytest.raises(ValueError, match="non-empty string"):
+        manager.check_and_increment(None)
+
+
+@mock_dynamodb
+def test_invalid_user_id_too_long():
+    """Test that oversized user_id is rejected."""
+    dynamodb = boto3.resource("dynamodb", region_name="us-east-1")
+    table = dynamodb.create_table(
+        TableName="bedrock-quota",
+        KeySchema=[{"AttributeName": "pk", "KeyType": "HASH"}],
+        AttributeDefinitions=[{"AttributeName": "pk", "AttributeType": "S"}],
+        BillingMode="PAY_PER_REQUEST",
+    )
+
+    manager = BedrockQuotaManager(table_name="bedrock-quota", quota_limit=5)
+
+    # User ID exceeding max length should raise ValueError
+    long_user_id = "a" * 257
+    with pytest.raises(ValueError, match="exceeds maximum length"):
+        manager.check_and_increment(long_user_id)
+
+
+@mock_dynamodb
+def test_invalid_user_id_invalid_chars():
+    """Test that user_id with invalid characters is rejected."""
+    dynamodb = boto3.resource("dynamodb", region_name="us-east-1")
+    table = dynamodb.create_table(
+        TableName="bedrock-quota",
+        KeySchema=[{"AttributeName": "pk", "KeyType": "HASH"}],
+        AttributeDefinitions=[{"AttributeName": "pk", "AttributeType": "S"}],
+        BillingMode="PAY_PER_REQUEST",
+    )
+
+    manager = BedrockQuotaManager(table_name="bedrock-quota", quota_limit=5)
+
+    # Test various invalid characters
+    invalid_ids = [
+        "user@example.com",  # @ not allowed
+        "user/id",  # / not allowed
+        "user id",  # space not allowed
+        "user#1",  # # not allowed
+        "user$name",  # $ not allowed
+        "user`id",  # backtick not allowed
+    ]
+
+    for invalid_id in invalid_ids:
+        with pytest.raises(ValueError, match="invalid characters"):
+            manager.check_and_increment(invalid_id)
+
+
+@mock_dynamodb
+def test_valid_user_id_formats():
+    """Test that valid user_id formats are accepted."""
+    dynamodb = boto3.resource("dynamodb", region_name="us-east-1")
+    table = dynamodb.create_table(
+        TableName="bedrock-quota",
+        KeySchema=[{"AttributeName": "pk", "KeyType": "HASH"}],
+        AttributeDefinitions=[{"AttributeName": "pk", "AttributeType": "S"}],
+        BillingMode="PAY_PER_REQUEST",
+    )
+
+    manager = BedrockQuotaManager(table_name="bedrock-quota", quota_limit=5)
+
+    # Valid user IDs should be accepted
+    valid_ids = [
+        "user123",  # alphanumeric
+        "user-id",  # with hyphen
+        "user_id",  # with underscore
+        "user.id",  # with dot
+        "USER123",  # uppercase
+        "a",  # single character
+        "user-123_test.name",  # combination
+    ]
+
+    for valid_id in valid_ids:
+        result = manager.check_and_increment(valid_id)
+        assert result["allowed"] is True
+        assert result["current_count"] == 1
+
+
+@mock_dynamodb
+def test_multiple_users_isolated_quota():
+    """Test that quota is properly isolated between different users."""
+    dynamodb = boto3.resource("dynamodb", region_name="us-east-1")
+    table = dynamodb.create_table(
+        TableName="bedrock-quota",
+        KeySchema=[{"AttributeName": "pk", "KeyType": "HASH"}],
+        AttributeDefinitions=[{"AttributeName": "pk", "AttributeType": "S"}],
+        BillingMode="PAY_PER_REQUEST",
+    )
+
+    manager = BedrockQuotaManager(table_name="bedrock-quota", quota_limit=3)
+
+    # User 1 uses 3 requests
+    for _ in range(3):
+        result = manager.check_and_increment("user1")
+        assert result["allowed"] is True
+
+    # User 1 is now at limit
+    result = manager.check_and_increment("user1")
+    assert result["allowed"] is False
+
+    # User 2 should still have full quota available (not affected by user1)
+    for i in range(3):
+        result = manager.check_and_increment("user2")
+        assert result["allowed"] is True
+        assert result["current_count"] == i + 1
+
+    # User 2 is now at limit
+    result = manager.check_and_increment("user2")
+    assert result["allowed"] is False
+
+    # User 1's quota should still show as over limit
+    result = manager.check_and_increment("user1")
+    assert result["allowed"] is False
+
+
+@mock_dynamodb
+def test_quota_state_nonexistent_user():
+    """Test reading quota state for a user with no quota entry."""
+    dynamodb = boto3.resource("dynamodb", region_name="us-east-1")
+    table = dynamodb.create_table(
+        TableName="bedrock-quota",
+        KeySchema=[{"AttributeName": "pk", "KeyType": "HASH"}],
+        AttributeDefinitions=[{"AttributeName": "pk", "AttributeType": "S"}],
+        BillingMode="PAY_PER_REQUEST",
+    )
+
+    manager = BedrockQuotaManager(table_name="bedrock-quota", quota_limit=100)
+
+    # Get state for user who has never made a request
+    state = manager.get_quota_state("user_new")
+    assert state["current_count"] == 0
+    assert state["limit"] == 100
+    assert "reset_at" in state
+
+    # Making a request should increment from 0
+    result = manager.check_and_increment("user_new")
+    assert result["allowed"] is True
+    assert result["current_count"] == 1

@@ -1,4 +1,5 @@
 import os
+import re
 from datetime import datetime, timedelta, timezone
 from typing import Optional
 import boto3
@@ -9,7 +10,15 @@ class BedrockQuotaManager:
     """
     Manages per-user Bedrock quota using DynamoDB as a persistent, shared store.
     Quota window is 24 hours (default); entries expire via TTL.
+
+    Security: User IDs are validated and sanitized to prevent injection attacks.
+    All public methods enforce strict input validation and fail-closed error handling.
     """
+
+    # Allowed characters in user_id: alphanumeric, hyphen, underscore, dot
+    # Prevents DynamoDB key injection and other attacks
+    USER_ID_PATTERN = re.compile(r'^[a-zA-Z0-9._-]+$')
+    MAX_USER_ID_LENGTH = 256
 
     def __init__(
         self,
@@ -26,7 +35,17 @@ class BedrockQuotaManager:
             quota_limit: Maximum requests per user per window
             window_hours: Quota window duration in hours
             region: AWS region (defaults to env or us-east-1)
+
+        Raises:
+            ValueError: If configuration is invalid
         """
+        if quota_limit <= 0:
+            raise ValueError("quota_limit must be positive")
+        if window_hours <= 0:
+            raise ValueError("window_hours must be positive")
+        if not table_name or not isinstance(table_name, str):
+            raise ValueError("table_name must be a non-empty string")
+
         self.table_name = table_name
         self.quota_limit = quota_limit
         self.window_hours = window_hours
@@ -42,6 +61,26 @@ class BedrockQuotaManager:
 
         self.table = self.dynamodb.Table(table_name)
 
+    def _validate_user_id(self, user_id: str) -> None:
+        """
+        Validate and sanitize user_id to prevent injection attacks.
+
+        Args:
+            user_id: The user ID to validate
+
+        Raises:
+            ValueError: If user_id is invalid
+        """
+        if not user_id or not isinstance(user_id, str):
+            raise ValueError("user_id must be a non-empty string")
+        if len(user_id) > self.MAX_USER_ID_LENGTH:
+            raise ValueError(f"user_id exceeds maximum length of {self.MAX_USER_ID_LENGTH}")
+        if not self.USER_ID_PATTERN.match(user_id):
+            raise ValueError(
+                "user_id contains invalid characters. "
+                "Allowed: alphanumeric, hyphen, underscore, dot"
+            )
+
     def _get_windows_elapsed(self) -> int:
         """
         Calculate number of windows elapsed since epoch.
@@ -56,6 +95,12 @@ class BedrockQuotaManager:
         """
         Generate a window-based partition key for the user.
         Window resets every `window_hours` hours from epoch.
+
+        Args:
+            user_id: The validated user ID
+
+        Returns:
+            A unique key combining user_id and current window
         """
         windows_elapsed = self._get_windows_elapsed()
         return f"{user_id}#{windows_elapsed}"
@@ -73,6 +118,9 @@ class BedrockQuotaManager:
         Uses a ConditionExpression to ensure the increment only succeeds
         if the user is still below their quota limit.
 
+        Args:
+            user_id: The user ID to check quota for
+
         Returns:
             {
                 "allowed": bool,
@@ -80,7 +128,13 @@ class BedrockQuotaManager:
                 "limit": int,
                 "reset_at": ISO8601 timestamp
             }
+
+        Raises:
+            ValueError: If user_id is invalid
         """
+        # Validate user_id before any DynamoDB operation
+        self._validate_user_id(user_id)
+
         window_key = self._get_window_key(user_id)
         ttl_timestamp = self._get_ttl_timestamp()
 
@@ -144,13 +198,22 @@ class BedrockQuotaManager:
         """
         Retrieve current quota state for a user without incrementing.
 
+        Args:
+            user_id: The user ID to retrieve quota state for
+
         Returns:
             {
                 "current_count": int,
                 "limit": int,
                 "reset_at": ISO8601 timestamp
             }
+
+        Raises:
+            ValueError: If user_id is invalid
         """
+        # Validate user_id before any DynamoDB operation
+        self._validate_user_id(user_id)
+
         window_key = self._get_window_key(user_id)
 
         try:
